@@ -1,8 +1,10 @@
-// danmu-api v2 - Netlify Function version
+// danmu-api v2.1 - Netlify Function version
 // 参考播放器里那 5 个弹幕接口（其中 1、3、5 是同一个 LogVar 弹幕API，
 // DanDanPlay v2 协议）：补全自动匹配、手动搜索、番剧详情、弹幕 JSON/XML，
 // 根目录返回一个简单的说明页，方便播放器“检测”。
-// 示例数据仍为内置样例，POST 的弹幕只保存在内存里，不会持久化。
+// 实时要求：所有接口都带 Cache-Control: no-store，播放器每次拉取都是最新；
+// POST 的新弹幕先写内存，再尽量写 Netlify Blobs 持久化，GET 时合并 Blobs
+// 里的新弹幕，失败时自动回落到内存，不影响接口可用。示例数据仍为内置样例。
 
 const ANIMES = [
   { animeId: 1, title: "雪地红裙", year: 2026, type: "anime", episodes: 1, image: "" },
@@ -57,8 +59,34 @@ const DANMAKU = {
   ],
 };
 
+const NO_CACHE = { "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", "Pragma": "no-cache", "Expires": "0" };
+
+async function loadExtra(commentId) {
+  try {
+    const { getStore } = await import("@netlify/blobs");
+    const store = getStore("danmu");
+    const raw = await store.get(`comment-${commentId}`, { type: "json" });
+    return Array.isArray(raw) ? raw : [];
+  } catch { return []; }
+}
+async function saveExtra(commentId, items) {
+  try {
+    const { getStore } = await import("@netlify/blobs");
+    const store = getStore("danmu");
+    await store.setJSON(`comment-${commentId}`, items);
+  } catch {}
+}
+async function allDanmaku(commentId) {
+  const base = DANMAKU[commentId] || [];
+  const extra = await loadExtra(commentId);
+  const merged = [...base];
+  for (const it of extra) if (!merged.some(m => m.time === it.time && m.text === it.text)) merged.push(it);
+  merged.sort((a, b) => a.time - b.time);
+  return merged;
+}
+
 function json(obj, status = 200) {
-  return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type" } });
+  return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type", ...NO_CACHE } });
 }
 function toXml(items) {
   let s = '<?xml version="1.0" encoding="UTF-8"?><i>';
@@ -87,11 +115,11 @@ export default async (request) => {
     const accept = request.headers.get("accept") || "";
     if (accept.includes("text/html")) {
       const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>danmu-api-simple</title></head><body><h1>danmu-api-simple</h1><p>Base URL: https://danmu-api-ayang.netlify.app</p><ul><li>GET /health</li><li>GET /api/v2/search/anime?keyword=</li><li>GET /api/v2/search/episodes?keyword=</li><li>GET /api/v2/bangumi/:id</li><li>GET /api/v2/comment/:id?format=json|xml</li><li>POST /api/v2/match</li><li>POST /api/v2/comment</li></ul><p>参考 DanDanPlay v2 / LogVar 弹幕API 协议，内置样例数据。</p></body></html>`;
-      return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", ...cors } });
+      return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", ...cors, ...NO_CACHE } });
     }
-    return json({ ok: true, name: "danmu-api-simple", version: "2.0.0" });
+    return json({ ok: true, name: "danmu-api-simple", version: "2.1.0" });
   }
-  if (path === "/health") return json({ ok: true, name: "danmu-api-simple", version: "2.0.0" });
+  if (path === "/health") return json({ ok: true, name: "danmu-api-simple", version: "2.1.0" });
 
   if (path === "/api/v2/search/anime") {
     const kw = url.searchParams.get("keyword") || url.searchParams.get("animeTitle") || "";
@@ -112,9 +140,9 @@ export default async (request) => {
   }
   if (path.startsWith("/api/v2/comment/")) {
     const id = path.split("/").pop();
-    const items = DANMAKU[id] || [];
-    if (url.searchParams.get("format") === "xml") return new Response(toXml(items), { headers: { "Content-Type": "application/xml; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
-    return json({ code: 0, commentId: id, data: items, count: items.length });
+    const items = await allDanmaku(id);
+    if (url.searchParams.get("format") === "xml") return new Response(toXml(items), { headers: { "Content-Type": "application/xml; charset=utf-8", "Access-Control-Allow-Origin": "*", ...NO_CACHE } });
+    return json({ code: 0, commentId: id, data: items, count: items.length, updatedAt: Date.now() });
   }
   if (path === "/api/v2/comment") {
     if (method === "POST") {
@@ -123,9 +151,13 @@ export default async (request) => {
       const item = { time: Number(data.time || 0), text: String(data.text || ""), color: Number(data.color ?? 16777215), mode: Number(data.mode || 1), date: Number(data.date || Math.floor(Date.now() / 1000)) };
       (DANMAKU[commentId] = DANMAKU[commentId] || []).push(item);
       DANMAKU[commentId].sort((a, b) => a.time - b.time);
-      return json({ code: 0, message: "ok", data: item });
+      const extra = await loadExtra(commentId);
+      extra.push(item);
+      await saveExtra(commentId, extra);
+      return json({ code: 0, message: "ok", data: item, updatedAt: Date.now() });
     }
-    return json({ code: 0, commentId: "1", data: DANMAKU["1"], count: DANMAKU["1"].length });
+    const items = await allDanmaku("1");
+    return json({ code: 0, commentId: "1", data: items, count: items.length, updatedAt: Date.now() });
   }
   if (path === "/api/v2/match" && method === "POST") {
     const data = await request.json().catch(() => ({}));
