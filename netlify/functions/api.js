@@ -1,4 +1,4 @@
-// danmu-api v3 - Netlify Function version (api-v3.js, NOT deployed yet)
+// danmu-api v4 - Netlify Function version
 // 目标：像 LogVar 弹幕API（SeqCrafter/danmu_api，DanDanPlay v2 协议）那样
 // 实时更新 —— 搜剧/匹配现去上游查，弹幕每次现取、不缓存弹幕，只缓存搜剧结果。
 // 自己写的代理逻辑，没有下载/复制 LogVar 项目原代码。
@@ -223,7 +223,7 @@ async function parallelSearch(kw) {
   if (hit) return { data: hit, cached: true, source: "cache", upstreamOk: true };
   const t0 = now();
   const collected = [];
-  const jobs = [searchBangumi(kw), searchJikan(kw), searchDandanPlay(kw), searchAggregator(kw)];
+  const jobs = [searchBangumi(kw), searchJikan(kw), searchDandanPlay(kw), searchAggregator(kw), searchBilibili(kw)];
   const all = Promise.all(jobs.map((p) => p.then((r) => { if (r?.length) collected.push(...r); }).catch(() => {})));
   await Promise.race([all, sleep(TOTAL_BUDGET_MS)]);
   const seen = new Set();
@@ -381,19 +381,129 @@ function episodesFor(a, capN = 200) {
   return list;
 }
 function parseFileName(fileName) {
-  const raw = String(fileName || "");
+  let raw = String(fileName || "").split("/").pop();
+  const atPlatform = raw.match(/@([a-z]+)\s*$/i);
+  const platform = atPlatform ? atPlatform[1].toLowerCase() : "";
+  if (atPlatform) raw = raw.slice(0, atPlatform.index).trim();
   const noExt = raw.replace(/\.[^.]+$/, "");
   const m = noExt.match(/[Ss](\d{1,2})[Ee](\d{1,3})|第(\d{1,3})[集話话]/);
   const episode = m ? Number(m[2] || m[3] || 1) : 1;
   const season = m?.[1] ? Number(m[1]) : 1;
-  const title = noExt.replace(/\[.*?\]|\(.*?\)/g, " ").replace(/[Ss]\d+[Ee]\d+|第\d+[集話话]/g, " ").replace(/[._-]+/g, " ").trim();
-  return { title, season, episode };
+  let ep2 = episode, titleBase = noExt;
+  if (!m) { const m2 = noExt.match(/[_\.-](\d{1,3})$/); if (m2) { ep2 = Number(m2[1]); titleBase = noExt.slice(0, m2.index); } }
+  const title = titleBase.replace(/\[.*?\]|\(.*?\)/g, " ").replace(/[Ss]\d+[Ee]\d+|第\d+[集話话]/g, " ").replace(/\b(19|20)\d{2}\b/g, " ").replace(/\b(2160p|1080p|720p|480p|4k|web|dl|h265|h264|x265|x264|hevc|ddp|aac|flac|hdr|dv|bluray|remux|25fps|60fps)\b/gi, " ").replace(/\b\d+(\.\d+)?\b/g, " ").replace(/[._-]+/g, " ").trim();
+  return { title, season, episode: ep2, platform };
+}
+
+
+// ── v4 新增（对照 huangxd-/danmu_api 功能清单自研实现，未复制其代码） ──
+// 日志环形缓冲（/api/logs）
+const LOG_RING = [];
+function logLine(level, msg) {
+  LOG_RING.push(`[${new Date().toISOString()}] ${level}: ${msg}`);
+  if (LOG_RING.length > 500) LOG_RING.splice(0, LOG_RING.length - 500);
+}
+// Bilibili WBI 签名搜索（公开算法）：补上 v3 缺的中文内容搜剧
+const WBI_MIXIN = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
+let wbiKeys = { at: 0, img: "", sub: "" };
+async function getWbiKeys() {
+  if (wbiKeys.img && now() - wbiKeys.at < 3600000) return wbiKeys;
+  const j = await fetchJson("https://api.bilibili.com/x/web-interface/nav", { headers: { "User-Agent": UA, Referer: "https://www.bilibili.com" } });
+  const img = String(j?.data?.wbi_img?.img_url || "").split("/").pop().split(".")[0];
+  const sub = String(j?.data?.wbi_img?.sub_url || "").split("/").pop().split(".")[0];
+  if (img && sub) wbiKeys = { at: now(), img, sub };
+  return wbiKeys;
+}
+async function searchBilibili(kw) {
+  const { img, sub } = await getWbiKeys();
+  if (!img) return [];
+  const mixin = WBI_MIXIN.map((i) => (img + sub)[i]).join("").slice(0, 32);
+  const params = { keyword: kw, search_type: "media_bangumi", page: "1", wts: String(Math.floor(now() / 1000)) };
+  const query = Object.keys(params).sort().map((k) => `${k}=${encodeURIComponent(params[k])}`).join("&");
+  const { createHash } = await import("node:crypto");
+  const wrid = createHash("md5").update(query + mixin).digest("hex");
+  const j = await fetchJson(`https://api.bilibili.com/x/web-interface/wbi/search/type?${query}&w_rid=${wrid}`, { headers: { "User-Agent": UA, Referer: "https://www.bilibili.com" } });
+  const list = Array.isArray(j?.data?.result) ? j.data.result : [];
+  return list.slice(0, 10).map((s) => ({
+    animeId: 3000000 + Number(s.season_id || s.media_id || 0),
+    title: String(s.title || "").replace(/<[^>]+>/g, ""),
+    year: 0, type: "anime", episodes: Number(s.ep_size || 0) || 0, source: "bilibili",
+  })).filter((a) => a.title && a.animeId > 3000000);
+}
+// 弹幕后处理：时间偏移 / 顶底转滚动 / 颜色转白 / 等间隔采样
+function postProcess(items, q) {
+  let out = items.map((d) => ({ ...d }));
+  const offset = Number(q.get("offset") || 0);
+  if (offset) out = out.map((d) => ({ ...d, time: Math.max(0, d.time + offset) }));
+  if (q.get("convertTopBottom") === "true" || process.env.CONVERT_TOP_BOTTOM_TO_SCROLL === "true")
+    out = out.map((d) => ({ ...d, mode: d.mode === 5 || d.mode === 4 ? 1 : d.mode }));
+  if (q.get("color") === "white" || process.env.CONVERT_COLOR === "white")
+    out = out.map((d) => ({ ...d, color: 16777215 }));
+  const limit = Number(q.get("limit") || 0);
+  if (limit > 0 && out.length > limit) {
+    const step = out.length / limit, sampled = [];
+    for (let i = 0; i < limit; i++) sampled.push(out[Math.floor(i * step)]);
+    out = sampled;
+  }
+  return out;
+}
+// 多格式输出：ass / artplayer / dplayer / ddplay / vod
+function toAss(items) {
+  const esc = (s) => String(s).replace(/\{/g, "(").replace(/\}/g, ")").replace(/\n/g, " ");
+  const fmt = (t) => { const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = (t % 60).toFixed(2).padStart(5, "0"); return `${h}:${String(m).padStart(2, "0")}:${s}`; };
+  let s = "[Script Info]\nTitle: danmu\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Danmu,Microsoft YaHei,48,&H00FFFFFF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,7,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+  items.forEach((d, i) => {
+    const lane = i % 12, y = 40 + lane * 56;
+    const color = "&H" + (d.color & 0xffffff).toString(16).padStart(6, "0").toUpperCase().replace(/(..)(..)(..)/, "$3$2$1");
+    const move = d.mode === 5 || d.mode === 4 ? `\\pos(960,${y})` : `\\move(2000,${y},-400,${y})`;
+    s += `Dialogue: 0,${fmt(d.time)},${fmt(d.time + 8)},Danmu,,0,0,0,,{${move}\\c${color}}${esc(d.text)}\n`;
+  });
+  return s;
+}
+function formatResponse(items, format, meta) {
+  const f = (format || process.env.DANMU_OUTPUT_FORMAT || "json").toLowerCase();
+  if (f === "xml" || f === "bili.xml") return new Response(toXml(items), { headers: { "Content-Type": "application/xml; charset=utf-8", "Access-Control-Allow-Origin": "*", ...NO_CACHE } });
+  if (f === "ass") return new Response(toAss(items), { headers: { "Content-Type": "text/x-ssa; charset=utf-8", "Access-Control-Allow-Origin": "*", ...NO_CACHE } });
+  if (f === "artplayer.json") return json({ code: 0, data: items.map((d) => ({ text: d.text, time: d.time, color: "#" + (d.color & 0xffffff).toString(16).padStart(6, "0"), mode: d.mode === 5 ? 1 : d.mode === 4 ? 2 : 0 })) });
+  if (f === "dplayer.json") return json({ code: 0, data: items.map((d) => [d.time, d.mode === 5 ? 1 : d.mode === 4 ? 2 : 0, d.color, "", d.text]) });
+  if (f === "vod.json") return json({ code: 0, danmuku: items.map((d) => ({ time: d.time, text: d.text, color: d.color, mode: d.mode })) });
+  return null; // json/ddplay 走原双格式
+}
+// 收藏（Netlify Blobs 持久化，失败回落内存）
+const favMem = new Map();
+async function favLoad() {
+  try { const { getStore } = await import("@netlify/blobs"); const raw = await getStore("danmu").get("favorites", { type: "json" }); if (Array.isArray(raw)) return raw; } catch {}
+  return [...favMem.values()];
+}
+async function favSave(list) {
+  favMem.clear(); for (const f of list) favMem.set(f.keyword, f);
+  try { const { getStore } = await import("@netlify/blobs"); await getStore("danmu").setJSON("favorites", list); } catch {}
+}
+// 本地弹幕库（上传 XML/JSON 文本，Blobs 持久化）
+const localMem = new Map();
+async function localLoad() {
+  try { const { getStore } = await import("@netlify/blobs"); const raw = await getStore("danmu").get("local-danmu", { type: "json" }); if (Array.isArray(raw)) return raw; } catch {}
+  return [...localMem.values()];
+}
+async function localSave(list) {
+  localMem.clear(); for (const r of list) localMem.set(r.resourceKey, r);
+  try { const { getStore } = await import("@netlify/blobs"); await getStore("danmu").setJSON("local-danmu", list); } catch {}
+}
+function parseUploadedDanmu(text) {
+  const t = String(text || "").trim();
+  if (t.startsWith("<")) return parseBiliXml(t);
+  try { const j = JSON.parse(t); const list = Array.isArray(j) ? j : (j.data || j.comments || []);
+    return list.map((c) => typeof c?.p === "string" ? { time: Number(c.p.split(",")[0] || 0), text: String(c.m || ""), color: Number(c.p.split(",")[2] || 16777215), mode: Number(c.p.split(",")[1] || 1), date: 0 } : { time: Number(c?.time || 0), text: String(c?.text || ""), color: Number(c?.color ?? 16777215), mode: Number(c?.mode || 1), date: 0 }).filter((d) => d.text);
+  } catch { return []; }
 }
 
 export default async (request) => {
   const t0 = now();
   const url = new URL(request.url);
-  const path = url.pathname;
+  let path = url.pathname;
+  const envToken = process.env.TOKEN || "";
+  if (envToken && path.startsWith("/" + envToken + "/")) path = path.slice(envToken.length + 1);
+  logLine("info", `${request.method} ${path}`);
   const method = request.method;
   const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type" };
   if (method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
@@ -401,14 +511,14 @@ export default async (request) => {
   if (path === "/") {
     const accept = request.headers.get("accept") || "";
     if (accept.includes("text/html")) {
-      const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>danmu-api-simple v3</title></head><body><h1>danmu-api-simple v3</h1><p>Base URL: https://danmu-api-ayang.netlify.app</p><p>速度：搜剧内存缓存 5 分钟；弹幕每次现取、单源超时 2.5s、总预算 3s、不缓存。</p><ul><li>GET /health</li><li>GET /api/v2/search/anime?keyword=</li><li>GET /api/v2/search/episodes?keyword=</li><li>GET /api/v2/bangumi/:id</li><li>GET /api/v2/comment/:id?format=json|xml&amp;limit=&amp;bvid=&amp;cid=</li><li>POST /api/v2/match</li><li>POST /api/v2/comment</li></ul></body></html>`;
+      const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>danmu-api-simple v4</title></head><body><h1>danmu-api-simple v4</h1><p>Base URL: https://danmu-api-ayang.netlify.app</p><p>速度：搜剧内存缓存 5 分钟；弹幕每次现取、单源超时 2.5s、总预算 3s、不缓存。</p><ul><li>GET /health</li><li>GET /api/v2/search/anime?keyword=</li><li>GET /api/v2/search/episodes?keyword=</li><li>GET /api/v2/bangumi/:id</li><li>GET /api/v2/comment/:id?format=json|xml&amp;limit=&amp;bvid=&amp;cid=</li><li>POST /api/v2/match</li><li>POST /api/v2/comment</li></ul></body></html>`;
       return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", ...cors, ...NO_CACHE } });
     }
-    return json({ ok: true, name: "danmu-api-simple", version: "3.0.0", source: "local:sample", upstreamOk: false, latencyMs: now() - t0 });
+    return json({ ok: true, name: "danmu-api-simple", version: "4.0.0", source: "local:sample", upstreamOk: false, latencyMs: now() - t0 });
   }
   if (path === "/health") {
     return json({
-      ok: true, name: "danmu-api-simple", version: "3.0.0",
+      ok: true, name: "danmu-api-simple", version: "4.0.0",
       upstreams: {
         dandanplay: Boolean(process.env.DANDANPLAY_APPID && process.env.DANDANPLAY_APPSECRET),
         bilibili: true, bangumi: true, jikan: true,
@@ -461,12 +571,15 @@ export default async (request) => {
       url: url.searchParams.get("url") || "",
       limit,
     });
-    if (url.searchParams.get("format") === "xml") {
-      return new Response(toXml(r.data), { headers: { "Content-Type": "application/xml; charset=utf-8", "Access-Control-Allow-Origin": "*", ...NO_CACHE } });
-    }
+    const processed = postProcess(r.data, url.searchParams);
+    const fmtResp = formatResponse(processed, url.searchParams.get("format"), r);
+    if (fmtResp) return fmtResp;
+    r.data = processed; r.count = processed.length;
     // 双格式：弹弹play 官方用 count/comments[{cid,p,m}]，简化版用 code/data，两套都给。
     const comments = r.data.map((d, i) => ({ cid: Math.floor(d.time * 1000) + i + 1, p: `${d.time},${d.mode},${d.color},0`, m: d.text }));
-    return json({ success: true, errorCode: 0, errorMessage: "", count: r.count, comments, code: 0, commentId: id, data: r.data, source: r.source, upstreamOk: r.upstreamOk, latencyMs: r.latencyMs, fetchedAt: r.fetchedAt });
+    const dur = url.searchParams.get("duration") === "true" ? { videoDuration: r.data.length ? Math.ceil(Math.max(...r.data.map((d) => d.time))) : 0 } : {};
+    const seg = url.searchParams.get("segmentflag") === "true" ? { segments: [{ segmentId: id, startTime: 0, endTime: dur.videoDuration || 0 }] } : {};
+    return json({ success: true, errorCode: 0, errorMessage: "", count: r.count, comments, code: 0, commentId: id, data: r.data, ...dur, ...seg, source: r.source, upstreamOk: r.upstreamOk, latencyMs: r.latencyMs, fetchedAt: r.fetchedAt });
   }
   if (path === "/api/v2/comment") {
     if (method === "POST") {
@@ -499,7 +612,78 @@ export default async (request) => {
       source: r.source, upstreamOk: r.upstreamOk, latencyMs: r.latencyMs ?? now() - t0,
     });
   }
+
+  if (path === "/api/logs") return json({ code: 0, data: LOG_RING.slice(-500) });
+  if (path === "/api/cache/animes") return json({ code: 0, data: [...searchCache.keys()] });
+  if (path === "/api/v2/segmentcomment" && method === "POST") {
+    const data = await request.json().catch(() => ({}));
+    const segId = String(data.segmentId || data.commentId || "1");
+    const r = await fetchCommentFast({ commentId: segId, bvid: "", cid: "", url: "", limit: DANMU_DEFAULT_LIMIT });
+    const processed = postProcess(r.data, url.searchParams);
+    const fmtResp = formatResponse(processed, url.searchParams.get("format"), r);
+    if (fmtResp) return fmtResp;
+    const comments = processed.map((d, i) => ({ cid: Math.floor(d.time * 1000) + i + 1, p: `${d.time},${d.mode},${d.color},0`, m: d.text }));
+    return json({ success: true, errorCode: 0, errorMessage: "", count: processed.length, comments, code: 0, data: processed, source: r.source, upstreamOk: r.upstreamOk, latencyMs: r.latencyMs });
+  }
+  if (path === "/api/v2/fongmi/danmaku" || path === "/danmaku" || path === "/danmaku/api/v2/fongmi/danmaku") {
+    let name = url.searchParams.get("name") || "", episode = Number(url.searchParams.get("episode") || 1);
+    if (method === "POST") { const d = await request.json().catch(() => ({})); name = d.name || name; episode = Number(d.episode || episode); }
+    const r = await parallelSearch(name);
+    const a = r.data[0];
+    const cr = await fetchCommentFast({ commentId: a ? String(a.animeId) : "1", bvid: "", cid: "", url: "", limit: DANMU_DEFAULT_LIMIT });
+    const processed = postProcess(cr.data, url.searchParams);
+    const fmtResp = formatResponse(processed, url.searchParams.get("format") || "json", cr);
+    if (fmtResp) return fmtResp;
+    const comments = processed.map((d, i) => ({ cid: Math.floor(d.time * 1000) + i + 1, p: `${d.time},${d.mode},${d.color},0`, m: d.text }));
+    return json({ success: true, errorCode: 0, errorMessage: "", count: processed.length, comments, code: 0, data: processed, animeTitle: a?.title || name, episode, source: cr.source, upstreamOk: cr.upstreamOk, latencyMs: cr.latencyMs });
+  }
+  if (path.startsWith("/api/v2/favorite/")) {
+    const action = path.split("/").pop();
+    let list = await favLoad();
+    if (action === "list") return json({ code: 0, favoriteSupported: true, data: list.map((f) => ({ keyword: f.keyword, source: f.source, totalEpisodes: f.results?.[0]?.episodes || 0, imageUrl: "", favoriteTime: f.favoriteTime, refreshTime: f.refreshTime })) });
+    const data = await request.json().catch(() => ({}));
+    const keyword = String(data.keyword || parseFileName(data.fileName || "").title || "").trim();
+    if (!keyword) return json({ code: 400, message: "keyword required" }, 400);
+    if (action === "add" || action === "refresh") {
+      searchCache.delete(`anime:${normKw(keyword)}`);
+      const r = await parallelSearch(keyword);
+      const nowMs = now();
+      const exist = list.find((f) => f.keyword === keyword);
+      const entry = { keyword, source: r.source, results: r.data, favoriteTime: exist?.favoriteTime || nowMs, refreshTime: nowMs };
+      list = [...list.filter((f) => f.keyword !== keyword), entry];
+      await favSave(list);
+      return json({ code: 0, message: "ok", data: { keyword, count: r.data.length } });
+    }
+    if (action === "remove") { list = list.filter((f) => f.keyword !== keyword); await favSave(list); return json({ code: 0, message: "ok" }); }
+    if (action === "schedule") return json({ code: 501, message: "schedule only on Node/Docker deployment" }, 501);
+  }
+  if (path === "/api/v2/local-danmu/upload" && method === "POST") {
+    const ct = request.headers.get("content-type") || "";
+    let title = url.searchParams.get("title") || "", text = "";
+    if (ct.includes("application/json")) { const d = await request.json().catch(() => ({})); title = d.title || title; text = d.content || ""; }
+    else text = await request.text().catch(() => "");
+    const items = parseUploadedDanmu(text);
+    if (!title || !items.length) return json({ code: 400, message: "title and danmu content required" }, 400);
+    const resourceKey = "local-" + Buffer.from(title).toString("base64url").slice(0, 24);
+    let list = await localLoad();
+    list = [...list.filter((r) => r.resourceKey !== resourceKey), { resourceKey, title, count: items.length, items, uploadTime: now() }];
+    await localSave(list);
+    return json({ code: 0, message: "ok", data: { resourceKey, title, count: items.length } });
+  }
+  if (path === "/api/v2/local-danmu/list") {
+    const list = await localLoad();
+    return json({ code: 0, data: list.map((r) => ({ resourceKey: r.resourceKey, title: r.title, count: r.count, uploadTime: r.uploadTime })) });
+  }
+  if (path.startsWith("/api/v2/local-danmu/")) {
+    const key = decodeURIComponent(path.split("/").pop());
+    let list = await localLoad();
+    const found = list.find((r) => r.resourceKey === key);
+    if (method === "DELETE") { list = list.filter((r) => r.resourceKey !== key); await localSave(list); return json({ code: 0, message: "ok" }); }
+    if (!found) return json({ code: 404, message: "not found" }, 404);
+    if (url.searchParams.get("format")) { const fr = formatResponse(found.items, url.searchParams.get("format"), {}); if (fr) return fr; }
+    return json({ code: 0, data: { resourceKey: found.resourceKey, title: found.title, count: found.count, items: found.items } });
+  }
   return json({ code: 404, message: "not found", source: "local:sample", upstreamOk: false, latencyMs: now() - t0 }, 404);
 };
 
-export const config = { path: ["/", "/health", "/api/v2/*"] };
+export const config = { path: ["/", "/health", "/api/v2/*", "/api/logs", "/api/cache/*", "/danmaku", "/danmaku/*"] };
